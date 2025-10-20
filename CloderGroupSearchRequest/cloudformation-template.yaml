@@ -1,0 +1,402 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'API Gateway -> Lambda -> DynamoDB Stack'
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    Description: Environment name (dev, staging, prod)
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+  CognitoAuthorizerStackName:
+    Type: String
+    Default: CloderAccounts
+    Description: Name of the stack containing the Cognito authorizer (without environment suffix)
+
+Resources:
+  # DynamoDB Table for Group Search Requests
+  GroupSearchRequestsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${EnvironmentName}-group-search-requests'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userID
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userID
+          KeyType: HASH
+        - AttributeName: createdAt
+          KeyType: RANGE
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # DynamoDB Table for Matched Groups
+  MatchedGroupsTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${EnvironmentName}-matched-groups'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: groupID
+          AttributeType: S
+        - AttributeName: createdAt
+          AttributeType: S
+      KeySchema:
+        - AttributeName: groupID
+          KeyType: HASH
+        - AttributeName: createdAt
+          KeyType: RANGE
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # IAM Role for Process Lambda
+  ProcessLambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${EnvironmentName}-process-lambda-dynamodb-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource: !GetAtt GroupSearchRequestsTable.Arn
+
+  # IAM Role for Group Matching Lambda
+  GroupMatchingLambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${EnvironmentName}-group-matching-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:UpdateItem
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !GetAtt GroupSearchRequestsTable.Arn
+                  - !GetAtt MatchedGroupsTable.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                Resource: !GetAtt MatchedGroupsTable.Arn
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetRecords
+                  - dynamodb:GetShardIterator
+                  - dynamodb:DescribeStream
+                  - dynamodb:ListStreams
+                Resource: !GetAtt GroupSearchRequestsTable.StreamArn
+        - PolicyName: CrossStackDynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource:
+                  Fn::Sub:
+                    - 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${UserDataTable}'
+                    - UserDataTable:
+                        Fn::ImportValue: !Sub '${CognitoAuthorizerStackName}-${EnvironmentName}-user-data-table-name'
+
+  # Lambda Function
+  ProcessGroupSearchRequestFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${EnvironmentName}-process-group-search-request'
+      Runtime: nodejs20.x
+      Handler: index.handler
+      Role: !GetAtt ProcessLambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          const { DynamoDBClient } = require('@aws-sdk/client-dynamodb');
+          const { DynamoDBDocumentClient, PutCommand } = require('@aws-sdk/lib-dynamodb');
+
+          const client = new DynamoDBClient({});
+          const docClient = DynamoDBDocumentClient.from(client);
+
+          exports.handler = async (event) => {
+              console.log('Received event:', JSON.stringify(event, null, 2));
+
+              try {
+                  const body = typeof event.body === 'string' ? JSON.parse(event.body) : event.body;
+
+                  const requiredFields = ['userID', 'availabilities', 'status', 'createdAt', 'updatedAt', 'matchedGroupID'];
+                  for (const field of requiredFields) {
+                      if (!body[field]) {
+                          return {
+                              statusCode: 400,
+                              headers: {
+                                  'Content-Type': 'application/json'
+                              },
+                              body: JSON.stringify({
+                                  message: `Missing required field: ${field}`
+                              })
+                          };
+                      }
+                  }
+
+                  const item = {
+                      userID: body.userID,
+                      availabilities: body.availabilities,
+                      status: body.status,
+                      createdAt: body.createdAt,
+                      updatedAt: body.updatedAt,
+                      matchedGroupID: body.matchedGroupID
+                  };
+
+                  const command = new PutCommand({
+                      TableName: process.env.TABLE_NAME,
+                      Item: item
+                  });
+
+                  await docClient.send(command);
+
+                  return {
+                      statusCode: 200,
+                      headers: {
+                          'Content-Type': 'application/json'
+                      },
+                      body: JSON.stringify({
+                          message: 'Item successfully added to DynamoDB',
+                          item: item
+                      })
+                  };
+
+              } catch (error) {
+                  console.error('Error:', error);
+                  return {
+                      statusCode: 500,
+                      headers: {
+                          'Content-Type': 'application/json'
+                      },
+                      body: JSON.stringify({
+                          message: 'Error processing request',
+                          error: error.message
+                      })
+                  };
+              }
+          };
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref GroupSearchRequestsTable
+      Timeout: 30
+      MemorySize: 256
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # Group Matching Lambda Function
+  GroupMatchingFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${EnvironmentName}-group-matching'
+      Runtime: nodejs20.x
+      Handler: groupMatcher.handler
+      Role: !GetAtt GroupMatchingLambdaExecutionRole.Arn
+      Code:
+        ZipFile: |
+          // Placeholder - will be replaced with actual code from lambda/groupMatcher.js during deployment
+          exports.handler = async (event) => {
+              console.log('Placeholder handler - deploy using external code');
+              return { statusCode: 200 };
+          };
+      Environment:
+        Variables:
+          GROUP_REQUESTS_TABLE: !Ref GroupSearchRequestsTable
+          MATCHED_GROUPS_TABLE: !Ref MatchedGroupsTable
+          USER_DATA_TABLE:
+            Fn::ImportValue: !Sub '${CognitoAuthorizerStackName}-${EnvironmentName}-user-data-table-name'
+      Timeout: 60
+      MemorySize: 512
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # DynamoDB Stream Event Source Mapping
+  GroupMatchingEventSourceMapping:
+    Type: AWS::Lambda::EventSourceMapping
+    Properties:
+      EventSourceArn: !GetAtt GroupSearchRequestsTable.StreamArn
+      FunctionName: !Ref GroupMatchingFunction
+      StartingPosition: LATEST
+      BatchSize: 10
+      MaximumBatchingWindowInSeconds: 5
+
+  # Lambda Permission for API Gateway
+  LambdaApiGatewayInvoke:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref ProcessGroupSearchRequestFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiGateway}/*/*'
+
+  # API Gateway REST API
+  ApiGateway:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${EnvironmentName}-group-search-requests-api'
+      Description: API for managing group search requests
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # API Gateway Resource
+  GroupSearchRequestResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      ParentId: !GetAtt ApiGateway.RootResourceId
+      PathPart: group-search-request
+      RestApiId: !Ref ApiGateway
+
+  # API Gateway Method (POST)
+  GroupSearchRequestPostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId:
+        Fn::ImportValue: !Sub '${CognitoAuthorizerStackName}-${EnvironmentName}-cognito-authorizer-id'
+      HttpMethod: POST
+      ResourceId: !Ref GroupSearchRequestResource
+      RestApiId: !Ref ApiGateway
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${ProcessGroupSearchRequestFunction.Arn}/invocations'
+        IntegrationResponses:
+          - StatusCode: 200
+      MethodResponses:
+        - StatusCode: 200
+          ResponseModels:
+            application/json: Empty
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: false
+
+  # OPTIONS method for CORS
+  GroupSearchRequestOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      AuthorizationType: NONE
+      HttpMethod: OPTIONS
+      ResourceId: !Ref GroupSearchRequestResource
+      RestApiId: !Ref ApiGateway
+      Integration:
+        Type: MOCK
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+              method.response.header.Access-Control-Allow-Methods: "'POST,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            ResponseTemplates:
+              application/json: ''
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: false
+            method.response.header.Access-Control-Allow-Methods: false
+            method.response.header.Access-Control-Allow-Origin: false
+
+  # API Gateway Deployment
+  ApiGatewayDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - GroupSearchRequestPostMethod
+      - GroupSearchRequestOptionsMethod
+    Properties:
+      RestApiId: !Ref ApiGateway
+      StageName: !Ref EnvironmentName
+
+  # CloudWatch Log Group for API Gateway
+  ApiGatewayLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/${EnvironmentName}-group-search-requests-api'
+      RetentionInDays: 30
+
+Outputs:
+  ApiEndpoint:
+    Description: API Gateway endpoint URL
+    Value: !Sub 'https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}/group-search-request'
+    Export:
+      Name: !Sub '${EnvironmentName}-api-endpoint'
+
+  DynamoDBTableName:
+    Description: DynamoDB table name
+    Value: !Ref GroupSearchRequestsTable
+    Export:
+      Name: !Sub '${EnvironmentName}-dynamodb-table'
+
+  LambdaFunctionArn:
+    Description: Lambda function ARN
+    Value: !GetAtt ProcessGroupSearchRequestFunction.Arn
+    Export:
+      Name: !Sub '${EnvironmentName}-lambda-arn'
+
+  ApiGatewayId:
+    Description: API Gateway ID
+    Value: !Ref ApiGateway
+    Export:
+      Name: !Sub '${EnvironmentName}-api-id'
+
+  AuthorizerInfo:
+    Description: Authentication method
+    Value: !Sub "Cognito User Pools JWT Authentication using shared authorizer from ${CognitoAuthorizerStackName}-${EnvironmentName} stack"
+
+  MatchedGroupsTableName:
+    Description: Matched groups DynamoDB table name
+    Value: !Ref MatchedGroupsTable
+    Export:
+      Name: !Sub '${EnvironmentName}-matched-groups-table'
+
+  GroupMatchingFunctionArn:
+    Description: Group matching Lambda function ARN
+    Value: !GetAtt GroupMatchingFunction.Arn
+    Export:
+      Name: !Sub '${EnvironmentName}-group-matching-lambda-arn'

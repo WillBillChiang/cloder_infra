@@ -1,0 +1,549 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'CloderChat - Real-time messaging infrastructure with REST API and JWT authentication'
+
+Parameters:
+  EnvironmentName:
+    Type: String
+    Default: dev
+    Description: Environment name (dev, staging, prod)
+    AllowedValues:
+      - dev
+      - staging
+      - prod
+
+  CognitoAuthorizerStackName:
+    Type: String
+    Default: CloderAccounts
+    Description: Name of the stack containing the Cognito authorizer (without environment suffix)
+
+Resources:
+  # ==================== DynamoDB Tables ====================
+  # Note: Using existing ${EnvironmentName}-matched-groups table for conversations
+  # The matched-groups table already exists and contains group information
+
+  MessagesTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${EnvironmentName}-messages'
+      BillingMode: PAY_PER_REQUEST
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      AttributeDefinitions:
+        - AttributeName: groupID
+          AttributeType: S
+        - AttributeName: timestamp
+          AttributeType: N
+        - AttributeName: messageId
+          AttributeType: S
+      KeySchema:
+        - AttributeName: groupID
+          KeyType: HASH
+        - AttributeName: timestamp
+          KeyType: RANGE
+      GlobalSecondaryIndexes:
+        - IndexName: MessageIdIndex
+          KeySchema:
+            - AttributeName: messageId
+              KeyType: HASH
+          Projection:
+            ProjectionType: ALL
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+        - Key: Application
+          Value: CloderChat
+
+  # ==================== IAM Roles ====================
+
+  ChatLambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${EnvironmentName}-chat-lambda-execution-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:PutItem
+                  - dynamodb:GetItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                  - dynamodb:DeleteItem
+                  - dynamodb:BatchGetItem
+                  - dynamodb:BatchWriteItem
+                Resource:
+                  - !GetAtt MessagesTable.Arn
+                  - !Sub '${MessagesTable.Arn}/index/*'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${EnvironmentName}-matched-groups'
+                  - !Sub 'arn:aws:dynamodb:${AWS::Region}:${AWS::AccountId}:table/${EnvironmentName}-matched-groups/index/*'
+
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs
+
+  # ==================== Lambda Functions ====================
+
+  GetGroupFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${EnvironmentName}-get-group'
+      Runtime: nodejs20.x
+      Handler: index.handler
+      Role: !GetAtt ChatLambdaExecutionRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          MATCHED_GROUPS_TABLE: !Sub '${EnvironmentName}-matched-groups'
+          ENVIRONMENT: !Ref EnvironmentName
+      Code:
+        ZipFile: |
+          // Placeholder - will be replaced during deployment
+          exports.handler = async (event) => {
+            return {
+              statusCode: 200,
+              body: JSON.stringify({ message: 'Placeholder function - deploy with deploy.sh' })
+            };
+          };
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  SendMessageFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${EnvironmentName}-send-message'
+      Runtime: nodejs20.x
+      Handler: index.handler
+      Role: !GetAtt ChatLambdaExecutionRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          MATCHED_GROUPS_TABLE: !Sub '${EnvironmentName}-matched-groups'
+          MESSAGES_TABLE: !Ref MessagesTable
+          ENVIRONMENT: !Ref EnvironmentName
+      Code:
+        ZipFile: |
+          // Placeholder - will be replaced during deployment
+          exports.handler = async (event) => {
+            return {
+              statusCode: 200,
+              body: JSON.stringify({ message: 'Placeholder function - deploy with deploy.sh' })
+            };
+          };
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  GetMessagesFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${EnvironmentName}-get-messages'
+      Runtime: nodejs20.x
+      Handler: index.handler
+      Role: !GetAtt ChatLambdaExecutionRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          MESSAGES_TABLE: !Ref MessagesTable
+          MATCHED_GROUPS_TABLE: !Sub '${EnvironmentName}-matched-groups'
+          ENVIRONMENT: !Ref EnvironmentName
+      Code:
+        ZipFile: |
+          // Placeholder - will be replaced during deployment
+          exports.handler = async (event) => {
+            return {
+              statusCode: 200,
+              body: JSON.stringify({ message: 'Placeholder function - deploy with deploy.sh' })
+            };
+          };
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  GetUserGroupsFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${EnvironmentName}-get-user-groups'
+      Runtime: nodejs20.x
+      Handler: index.handler
+      Role: !GetAtt ChatLambdaExecutionRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          MATCHED_GROUPS_TABLE: !Sub '${EnvironmentName}-matched-groups'
+          MESSAGES_TABLE: !Ref MessagesTable
+          ENVIRONMENT: !Ref EnvironmentName
+      Code:
+        ZipFile: |
+          // Placeholder - will be replaced during deployment
+          exports.handler = async (event) => {
+            return {
+              statusCode: 200,
+              body: JSON.stringify({ message: 'Placeholder function - deploy with deploy.sh' })
+            };
+          };
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # ==================== API Gateway ====================
+
+  ChatRestApi:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${EnvironmentName}-cloder-chat-api'
+      Description: !Sub 'CloderChat REST API for ${EnvironmentName}'
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # Import Cognito Authorizer from CloderAccounts stack
+  ChatApiAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Properties:
+      Name: !Sub '${EnvironmentName}-chat-cognito-authorizer'
+      Type: COGNITO_USER_POOLS
+      IdentitySource: method.request.header.Authorization
+      RestApiId: !Ref ChatRestApi
+      ProviderARNs:
+        - Fn::ImportValue: !Sub '${CognitoAuthorizerStackName}-${EnvironmentName}-UserPoolArn'
+
+  # Enable CloudWatch Logs for API Gateway
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  # ==================== API Resources ====================
+
+  # /groups resource
+  GroupsResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ChatRestApi
+      ParentId: !GetAtt ChatRestApi.RootResourceId
+      PathPart: groups
+
+  # /groups OPTIONS (CORS)
+  GroupsOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ChatRestApi
+      ResourceId: !Ref GroupsResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            ResponseTemplates:
+              application/json: ''
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: false
+            method.response.header.Access-Control-Allow-Methods: false
+            method.response.header.Access-Control-Allow-Origin: false
+
+  # GET /groups
+  GetUserGroupsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ChatRestApi
+      ResourceId: !Ref GroupsResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref ChatApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GetUserGroupsFunction.Arn}/invocations'
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: false
+
+  # /groups/{groupId} resource
+  GroupResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ChatRestApi
+      ParentId: !Ref GroupsResource
+      PathPart: '{groupId}'
+
+  # GET /groups/{groupId}
+  GetGroupMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ChatRestApi
+      ResourceId: !Ref GroupResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref ChatApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GetGroupFunction.Arn}/invocations'
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: false
+
+  # /groups/{groupId}/messages resource
+  MessagesResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ChatRestApi
+      ParentId: !Ref GroupResource
+      PathPart: messages
+
+  # /groups/{groupId}/messages OPTIONS (CORS)
+  MessagesOptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ChatRestApi
+      ResourceId: !Ref MessagesResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,POST,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            ResponseTemplates:
+              application/json: ''
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: false
+            method.response.header.Access-Control-Allow-Methods: false
+            method.response.header.Access-Control-Allow-Origin: false
+
+  # POST /groups/{groupId}/messages
+  SendMessageMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ChatRestApi
+      ResourceId: !Ref MessagesResource
+      HttpMethod: POST
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref ChatApiAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${SendMessageFunction.Arn}/invocations'
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: false
+
+  # GET /groups/{groupId}/messages
+  GetMessagesMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ChatRestApi
+      ResourceId: !Ref MessagesResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref ChatApiAuthorizer
+      RequestParameters:
+        method.request.querystring.limit: false
+        method.request.querystring.lastEvaluatedKey: false
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${GetMessagesFunction.Arn}/invocations'
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Origin: false
+
+  # ==================== Lambda Permissions ====================
+
+  GetGroupPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GetGroupFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ChatRestApi}/*'
+
+  SendMessagePermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref SendMessageFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ChatRestApi}/*'
+
+  GetMessagesPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GetMessagesFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ChatRestApi}/*'
+
+  GetUserGroupsPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref GetUserGroupsFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ChatRestApi}/*'
+
+  # ==================== API Deployment ====================
+
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - GetGroupMethod
+      - GetUserGroupsMethod
+      - SendMessageMethod
+      - GetMessagesMethod
+      - GroupsOptionsMethod
+      - MessagesOptionsMethod
+    Properties:
+      RestApiId: !Ref ChatRestApi
+      Description: !Sub 'Deployment for ${EnvironmentName}'
+
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref ChatRestApi
+      DeploymentId: !Ref ApiDeployment
+      StageName: !Ref EnvironmentName
+      Description: !Sub '${EnvironmentName} stage'
+      TracingEnabled: true
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          LoggingLevel: INFO
+          DataTraceEnabled: true
+          MetricsEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref EnvironmentName
+
+  # CloudWatch Log Group for API Gateway
+  ApiGatewayLogGroup:
+    Type: AWS::Logs::LogGroup
+    Properties:
+      LogGroupName: !Sub '/aws/apigateway/${EnvironmentName}-cloder-chat-api'
+      RetentionInDays: 30
+
+# ==================== Outputs ====================
+
+Outputs:
+  MatchedGroupsTableName:
+    Description: Name of the Matched Groups DynamoDB table (existing table, not created by this stack)
+    Value: !Sub '${EnvironmentName}-matched-groups'
+    Export:
+      Name: !Sub 'CloderChat-${EnvironmentName}-MatchedGroupsTableName'
+
+  MessagesTableName:
+    Description: Name of the Messages DynamoDB table
+    Value: !Ref MessagesTable
+    Export:
+      Name: !Sub 'CloderChat-${EnvironmentName}-MessagesTableName'
+
+  MessagesTableArn:
+    Description: ARN of the Messages DynamoDB table
+    Value: !GetAtt MessagesTable.Arn
+    Export:
+      Name: !Sub 'CloderChat-${EnvironmentName}-MessagesTableArn'
+
+  ApiGatewayUrl:
+    Description: URL of the Chat API Gateway
+    Value: !Sub 'https://${ChatRestApi}.execute-api.${AWS::Region}.amazonaws.com/${EnvironmentName}'
+    Export:
+      Name: !Sub 'CloderChat-${EnvironmentName}-ApiGatewayUrl'
+
+  ApiGatewayId:
+    Description: ID of the Chat API Gateway
+    Value: !Ref ChatRestApi
+    Export:
+      Name: !Sub 'CloderChat-${EnvironmentName}-ApiGatewayId'
+
+  GetGroupFunctionArn:
+    Description: ARN of the Get Group Lambda function
+    Value: !GetAtt GetGroupFunction.Arn
+    Export:
+      Name: !Sub 'CloderChat-${EnvironmentName}-GetGroupFunctionArn'
+
+  SendMessageFunctionArn:
+    Description: ARN of the Send Message Lambda function
+    Value: !GetAtt SendMessageFunction.Arn
+    Export:
+      Name: !Sub 'CloderChat-${EnvironmentName}-SendMessageFunctionArn'
+
+  GetMessagesFunctionArn:
+    Description: ARN of the Get Messages Lambda function
+    Value: !GetAtt GetMessagesFunction.Arn
+    Export:
+      Name: !Sub 'CloderChat-${EnvironmentName}-GetMessagesFunctionArn'
+
+  GetUserGroupsFunctionArn:
+    Description: ARN of the Get User Groups Lambda function
+    Value: !GetAtt GetUserGroupsFunction.Arn
+    Export:
+      Name: !Sub 'CloderChat-${EnvironmentName}-GetUserGroupsFunctionArn'
+
+  AuthorizerInfo:
+    Description: Authentication method
+    Value: !Sub "Cognito User Pools JWT Authentication using shared authorizer from ${CognitoAuthorizerStackName}-${EnvironmentName} stack"

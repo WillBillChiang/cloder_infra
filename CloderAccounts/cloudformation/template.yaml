@@ -1,0 +1,915 @@
+AWSTemplateFormatVersion: '2010-09-09'
+Description: 'Cloder User Accounts Infrastructure - Cognito, DynamoDB, API Gateway, and Lambda'
+
+Parameters:
+  Environment:
+    Type: String
+    Description: Environment name (dev or prod)
+    AllowedValues:
+      - dev
+      - prod
+    Default: dev
+
+Resources:
+  # CloudWatch Logs Role for API Gateway
+  ApiGatewayCloudWatchRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-api-gateway-cloudwatch-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: apigateway.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AmazonAPIGatewayPushToCloudWatchLogs
+
+  # API Gateway Account Settings (one per region)
+  ApiGatewayAccount:
+    Type: AWS::ApiGateway::Account
+    Properties:
+      CloudWatchRoleArn: !GetAtt ApiGatewayCloudWatchRole.Arn
+
+  # Cognito User Pool
+  CognitoUserPool:
+    Type: AWS::Cognito::UserPool
+    Properties:
+      UserPoolName: !Sub '${Environment}-cloder-user-pool'
+      AutoVerifiedAttributes:
+        - email
+      UsernameAttributes:
+        - email
+      Schema:
+        - Name: email
+          Required: true
+          Mutable: false
+        - Name: name
+          Required: true
+          Mutable: true
+      Policies:
+        PasswordPolicy:
+          MinimumLength: 8
+          RequireUppercase: true
+          RequireLowercase: true
+          RequireNumbers: true
+          RequireSymbols: true
+      AccountRecoverySetting:
+        RecoveryMechanisms:
+          - Name: verified_email
+            Priority: 1
+      UserAttributeUpdateSettings:
+        AttributesRequireVerificationBeforeUpdate:
+          - email
+
+  # Cognito User Pool Client
+  CognitoUserPoolClient:
+    Type: AWS::Cognito::UserPoolClient
+    Properties:
+      ClientName: !Sub '${Environment}-cloder-client'
+      UserPoolId: !Ref CognitoUserPool
+      GenerateSecret: false
+      ExplicitAuthFlows:
+        - ALLOW_USER_SRP_AUTH
+        - ALLOW_REFRESH_TOKEN_AUTH
+        - ALLOW_USER_PASSWORD_AUTH
+      PreventUserExistenceErrors: ENABLED
+      AccessTokenValidity: 1
+      IdTokenValidity: 1
+      RefreshTokenValidity: 30
+      TokenValidityUnits:
+        AccessToken: hours
+        IdToken: hours
+        RefreshToken: days
+
+  # DynamoDB Table for User Data
+  UserDataTable:
+    Type: AWS::DynamoDB::Table
+    Properties:
+      TableName: !Sub '${Environment}-user-data'
+      BillingMode: PAY_PER_REQUEST
+      AttributeDefinitions:
+        - AttributeName: userId
+          AttributeType: S
+        - AttributeName: dataType
+          AttributeType: S
+      KeySchema:
+        - AttributeName: userId
+          KeyType: HASH
+        - AttributeName: dataType
+          KeyType: RANGE
+      StreamSpecification:
+        StreamViewType: NEW_AND_OLD_IMAGES
+      PointInTimeRecoverySpecification:
+        PointInTimeRecoveryEnabled: true
+      SSESpecification:
+        SSEEnabled: true
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Application
+          Value: CloderAccounts
+
+  # S3 Bucket for Profile Pictures
+  ProfilePicturesBucket:
+    Type: AWS::S3::Bucket
+    Properties:
+      BucketName: !Sub '${Environment}-cloder-profile-pictures-${AWS::AccountId}'
+      PublicAccessBlockConfiguration:
+        BlockPublicAcls: true
+        BlockPublicPolicy: true
+        IgnorePublicAcls: true
+        RestrictPublicBuckets: true
+      CorsConfiguration:
+        CorsRules:
+          - AllowedHeaders:
+              - '*'
+            AllowedMethods:
+              - GET
+              - PUT
+              - POST
+            AllowedOrigins:
+              - '*'
+            MaxAge: 3000
+      LifecycleConfiguration:
+        Rules:
+          - Id: DeleteOldVersions
+            Status: Enabled
+            NoncurrentVersionExpirationInDays: 30
+      VersioningConfiguration:
+        Status: Enabled
+      BucketEncryption:
+        ServerSideEncryptionConfiguration:
+          - ServerSideEncryptionByDefault:
+              SSEAlgorithm: AES256
+      Tags:
+        - Key: Environment
+          Value: !Ref Environment
+        - Key: Application
+          Value: CloderAccounts
+
+  # S3 Bucket Policy for CloudFront access (optional for future CDN)
+  ProfilePicturesBucketPolicy:
+    Type: AWS::S3::BucketPolicy
+    Properties:
+      Bucket: !Ref ProfilePicturesBucket
+      PolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Sid: AllowLambdaAccess
+            Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action:
+              - s3:GetObject
+              - s3:PutObject
+              - s3:DeleteObject
+            Resource: !Sub '${ProfilePicturesBucket.Arn}/*'
+            Condition:
+              StringEquals:
+                aws:SourceAccount: !Ref AWS::AccountId
+
+  # IAM Role for Lambda
+  LambdaExecutionRole:
+    Type: AWS::IAM::Role
+    Properties:
+      RoleName: !Sub '${Environment}-cloder-lambda-role'
+      AssumeRolePolicyDocument:
+        Version: '2012-10-17'
+        Statement:
+          - Effect: Allow
+            Principal:
+              Service: lambda.amazonaws.com
+            Action: sts:AssumeRole
+      ManagedPolicyArns:
+        - arn:aws:iam::aws:policy/service-role/AWSLambdaBasicExecutionRole
+      Policies:
+        - PolicyName: DynamoDBAccess
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - dynamodb:GetItem
+                  - dynamodb:PutItem
+                  - dynamodb:UpdateItem
+                  - dynamodb:DeleteItem
+                  - dynamodb:Query
+                  - dynamodb:Scan
+                Resource: !GetAtt UserDataTable.Arn
+        - PolicyName: S3Access
+          PolicyDocument:
+            Version: '2012-10-17'
+            Statement:
+              - Effect: Allow
+                Action:
+                  - s3:GetObject
+                  - s3:PutObject
+                  - s3:DeleteObject
+                  - s3:PutObjectAcl
+                Resource: !Sub '${ProfilePicturesBucket.Arn}/*'
+              - Effect: Allow
+                Action:
+                  - s3:ListBucket
+                Resource: !GetAtt ProfilePicturesBucket.Arn
+
+  # Lambda Function for User Data Management
+  UserDataFunction:
+    Type: AWS::Lambda::Function
+    Properties:
+      FunctionName: !Sub '${Environment}-user-data-function'
+      Runtime: python3.11
+      Handler: index.lambda_handler
+      Role: !GetAtt LambdaExecutionRole.Arn
+      Timeout: 30
+      Environment:
+        Variables:
+          TABLE_NAME: !Ref UserDataTable
+          S3_BUCKET: !Ref ProfilePicturesBucket
+          ENVIRONMENT: !Ref Environment
+      Code:
+        ZipFile: |
+          import json
+          import boto3
+          import os
+          import base64
+          import uuid
+          from decimal import Decimal
+          from datetime import datetime
+          from urllib.parse import quote
+
+          dynamodb = boto3.resource('dynamodb')
+          s3_client = boto3.client('s3')
+          table = dynamodb.Table(os.environ['TABLE_NAME'])
+          s3_bucket = os.environ['S3_BUCKET']
+
+          class DecimalEncoder(json.JSONEncoder):
+              def default(self, obj):
+                  if isinstance(obj, Decimal):
+                      return float(obj)
+                  return super(DecimalEncoder, self).default(obj)
+
+          def validate_profile_data(data, data_type):
+              """Validate profile data based on dataType"""
+              if data_type != 'profile':
+                  return None  # Only validate profile dataType
+
+              errors = []
+
+              # Required fields
+              if not data.get('email'):
+                  errors.append('email is required')
+              elif not isinstance(data['email'], str) or '@' not in data['email']:
+                  errors.append('email must be a valid email address')
+
+              if not data.get('name'):
+                  errors.append('name is required')
+              elif not isinstance(data['name'], str) or len(data['name'].strip()) == 0:
+                  errors.append('name cannot be empty')
+
+              if 'bio' not in data:
+                  errors.append('bio is required (can be empty string)')
+              elif not isinstance(data.get('bio'), str):
+                  errors.append('bio must be a string')
+
+              if 'hobbies' not in data:
+                  errors.append('hobbies is required (can be empty list)')
+              elif not isinstance(data.get('hobbies'), list):
+                  errors.append('hobbies must be a list')
+              elif not all(isinstance(h, str) for h in data.get('hobbies', [])):
+                  errors.append('all hobbies must be strings')
+
+              if 'birthday' not in data:
+                  errors.append('birthday is required')
+              elif data['birthday'] is not None:
+                  if not isinstance(data['birthday'], str):
+                      errors.append('birthday must be a string (ISO 8601 format: YYYY-MM-DD) or null')
+                  else:
+                      # Validate date format (YYYY-MM-DD)
+                      try:
+                          parts = data['birthday'].split('-')
+                          if len(parts) != 3:
+                              errors.append('birthday must be in format YYYY-MM-DD')
+                          else:
+                              year, month, day = int(parts[0]), int(parts[1]), int(parts[2])
+                              if not (1900 <= year <= 2100 and 1 <= month <= 12 and 1 <= day <= 31):
+                                  errors.append('birthday has invalid date values')
+                      except (ValueError, AttributeError):
+                          errors.append('birthday must be in format YYYY-MM-DD')
+
+              # Optional fields with type checking
+              if 'education' in data and data['education'] is not None:
+                  if not isinstance(data['education'], str):
+                      errors.append('education must be a string or null')
+
+              if 'employment' in data and data['employment'] is not None:
+                  if not isinstance(data['employment'], str):
+                      errors.append('employment must be a string or null')
+
+              if 'profilePicture' in data and data['profilePicture'] is not None:
+                  if not isinstance(data['profilePicture'], str):
+                      errors.append('profilePicture must be a string URL or null')
+
+              return errors if errors else None
+
+          def upload_profile_picture_to_s3(user_id, image_data_base64):
+              """Upload base64 encoded image to S3 and return URL"""
+              try:
+                  # Decode base64 image
+                  image_bytes = base64.b64decode(image_data_base64)
+
+                  # Generate unique filename
+                  file_extension = 'jpg'  # Default, could detect from image
+                  filename = f"{user_id}/profile-{uuid.uuid4()}.{file_extension}"
+
+                  # Upload to S3
+                  s3_client.put_object(
+                      Bucket=s3_bucket,
+                      Key=filename,
+                      Body=image_bytes,
+                      ContentType='image/jpeg',
+                      ServerSideEncryption='AES256'
+                  )
+
+                  # Return S3 URL
+                  return f"s3://{s3_bucket}/{filename}"
+
+              except Exception as e:
+                  print(f"Error uploading to S3: {str(e)}")
+                  raise
+
+          def generate_presigned_url(s3_key, expiration=3600):
+              """Generate a presigned URL for accessing profile pictures"""
+              try:
+                  url = s3_client.generate_presigned_url(
+                      'get_object',
+                      Params={'Bucket': s3_bucket, 'Key': s3_key},
+                      ExpiresIn=expiration
+                  )
+                  return url
+              except Exception as e:
+                  print(f"Error generating presigned URL: {str(e)}")
+                  return None
+
+          def lambda_handler(event, context):
+              print(f"Event: {json.dumps(event)}")
+
+              # Extract user ID from JWT claims
+              try:
+                  claims = event['requestContext']['authorizer']['claims']
+                  authenticated_user_id = claims['sub']
+              except KeyError:
+                  return {
+                      'statusCode': 401,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': '*'
+                      },
+                      'body': json.dumps({'error': 'Unauthorized - No valid JWT token'})
+                  }
+
+              # Parse request
+              http_method = event['httpMethod']
+              path = event['path']
+
+              # Get userId from path parameter if present
+              path_parameters = event.get('pathParameters', {}) or {}
+              user_id = path_parameters.get('userId')
+
+              # Security check: user can only access their own data
+              if user_id and user_id != authenticated_user_id:
+                  return {
+                      'statusCode': 403,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': '*'
+                      },
+                      'body': json.dumps({'error': 'Forbidden - You can only access your own data'})
+                  }
+
+              # If no userId in path, use authenticated user's ID
+              if not user_id:
+                  user_id = authenticated_user_id
+
+              try:
+                  if http_method == 'GET':
+                      return handle_get(user_id, event)
+                  elif http_method == 'POST':
+                      return handle_post(user_id, event)
+                  elif http_method == 'PUT':
+                      return handle_put(user_id, event)
+                  elif http_method == 'DELETE':
+                      return handle_delete(user_id, event)
+                  else:
+                      return {
+                          'statusCode': 405,
+                          'headers': {
+                              'Content-Type': 'application/json',
+                              'Access-Control-Allow-Origin': '*'
+                          },
+                          'body': json.dumps({'error': 'Method not allowed'})
+                      }
+              except Exception as e:
+                  print(f"Error: {str(e)}")
+                  return {
+                      'statusCode': 500,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': '*'
+                      },
+                      'body': json.dumps({'error': 'Internal server error', 'message': str(e)})
+                  }
+
+          def handle_get(user_id, event):
+              """Retrieve user data"""
+              query_params = event.get('queryStringParameters', {}) or {}
+              data_type = query_params.get('dataType')
+
+              if data_type:
+                  # Get specific data type
+                  response = table.get_item(
+                      Key={
+                          'userId': user_id,
+                          'dataType': data_type
+                      }
+                  )
+                  item = response.get('Item')
+                  if not item:
+                      return {
+                          'statusCode': 404,
+                          'headers': {
+                              'Content-Type': 'application/json',
+                              'Access-Control-Allow-Origin': '*'
+                          },
+                          'body': json.dumps({'error': 'Data not found'})
+                      }
+                  return {
+                      'statusCode': 200,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': '*'
+                      },
+                      'body': json.dumps(item, cls=DecimalEncoder)
+                  }
+              else:
+                  # Get all data for user
+                  response = table.query(
+                      KeyConditionExpression='userId = :uid',
+                      ExpressionAttributeValues={
+                          ':uid': user_id
+                      }
+                  )
+                  return {
+                      'statusCode': 200,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': '*'
+                      },
+                      'body': json.dumps({
+                          'items': response.get('Items', []),
+                          'count': len(response.get('Items', []))
+                      }, cls=DecimalEncoder)
+                  }
+
+          def handle_post(user_id, event):
+              """Create new user data"""
+              try:
+                  body = json.loads(event['body'])
+              except (json.JSONDecodeError, TypeError):
+                  return {
+                      'statusCode': 400,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': '*'
+                      },
+                      'body': json.dumps({'error': 'Invalid JSON in request body'})
+                  }
+
+              data_type = body.get('dataType')
+              if not data_type:
+                  return {
+                      'statusCode': 400,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': '*'
+                      },
+                      'body': json.dumps({'error': 'dataType is required'})
+                  }
+
+              data = body.get('data', {})
+
+              # Validate profile data
+              validation_errors = validate_profile_data(data, data_type)
+              if validation_errors:
+                  return {
+                      'statusCode': 400,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': '*'
+                      },
+                      'body': json.dumps({'error': 'Validation failed', 'details': validation_errors})
+                  }
+
+              # Handle profile picture upload if provided as base64
+              if data_type == 'profile' and 'profilePictureBase64' in body:
+                  try:
+                      s3_url = upload_profile_picture_to_s3(user_id, body['profilePictureBase64'])
+                      data['profilePicture'] = s3_url
+                  except Exception as e:
+                      return {
+                          'statusCode': 400,
+                          'headers': {
+                              'Content-Type': 'application/json',
+                              'Access-Control-Allow-Origin': '*'
+                          },
+                          'body': json.dumps({'error': 'Failed to upload profile picture', 'details': str(e)})
+                      }
+
+              # Prepare item
+              item = {
+                  'userId': user_id,
+                  'dataType': data_type,
+                  'data': data,
+                  'createdAt': datetime.utcnow().isoformat(),
+                  'updatedAt': datetime.utcnow().isoformat()
+              }
+
+              # Add to DynamoDB
+              table.put_item(Item=item)
+
+              return {
+                  'statusCode': 201,
+                  'headers': {
+                      'Content-Type': 'application/json',
+                      'Access-Control-Allow-Origin': '*'
+                  },
+                  'body': json.dumps({
+                      'message': 'Data created successfully',
+                      'item': item
+                  }, cls=DecimalEncoder)
+              }
+
+          def handle_put(user_id, event):
+              """Update existing user data"""
+              try:
+                  body = json.loads(event['body'])
+              except (json.JSONDecodeError, TypeError):
+                  return {
+                      'statusCode': 400,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': '*'
+                      },
+                      'body': json.dumps({'error': 'Invalid JSON in request body'})
+                  }
+
+              data_type = body.get('dataType')
+              if not data_type:
+                  return {
+                      'statusCode': 400,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': '*'
+                      },
+                      'body': json.dumps({'error': 'dataType is required'})
+                  }
+
+              data = body.get('data', {})
+
+              # Validate profile data
+              validation_errors = validate_profile_data(data, data_type)
+              if validation_errors:
+                  return {
+                      'statusCode': 400,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': '*'
+                      },
+                      'body': json.dumps({'error': 'Validation failed', 'details': validation_errors})
+                  }
+
+              # Handle profile picture upload if provided as base64
+              if data_type == 'profile' and 'profilePictureBase64' in body:
+                  try:
+                      s3_url = upload_profile_picture_to_s3(user_id, body['profilePictureBase64'])
+                      data['profilePicture'] = s3_url
+                  except Exception as e:
+                      return {
+                          'statusCode': 400,
+                          'headers': {
+                              'Content-Type': 'application/json',
+                              'Access-Control-Allow-Origin': '*'
+                          },
+                          'body': json.dumps({'error': 'Failed to upload profile picture', 'details': str(e)})
+                      }
+
+              # Update item
+              response = table.update_item(
+                  Key={
+                      'userId': user_id,
+                      'dataType': data_type
+                  },
+                  UpdateExpression='SET #data = :data, updatedAt = :updated',
+                  ExpressionAttributeNames={
+                      '#data': 'data'
+                  },
+                  ExpressionAttributeValues={
+                      ':data': data,
+                      ':updated': datetime.utcnow().isoformat()
+                  },
+                  ReturnValues='ALL_NEW'
+              )
+
+              return {
+                  'statusCode': 200,
+                  'headers': {
+                      'Content-Type': 'application/json',
+                      'Access-Control-Allow-Origin': '*'
+                  },
+                  'body': json.dumps({
+                      'message': 'Data updated successfully',
+                      'item': response['Attributes']
+                  }, cls=DecimalEncoder)
+              }
+
+          def handle_delete(user_id, event):
+              """Delete user data"""
+              query_params = event.get('queryStringParameters', {}) or {}
+              data_type = query_params.get('dataType')
+
+              if not data_type:
+                  return {
+                      'statusCode': 400,
+                      'headers': {
+                          'Content-Type': 'application/json',
+                          'Access-Control-Allow-Origin': '*'
+                      },
+                      'body': json.dumps({'error': 'dataType query parameter is required'})
+                  }
+
+              table.delete_item(
+                  Key={
+                      'userId': user_id,
+                      'dataType': data_type
+                  }
+              )
+
+              return {
+                  'statusCode': 200,
+                  'headers': {
+                      'Content-Type': 'application/json',
+                      'Access-Control-Allow-Origin': '*'
+                  },
+                  'body': json.dumps({'message': 'Data deleted successfully'})
+              }
+
+  # Lambda Permission for API Gateway
+  LambdaApiGatewayPermission:
+    Type: AWS::Lambda::Permission
+    Properties:
+      FunctionName: !Ref UserDataFunction
+      Action: lambda:InvokeFunction
+      Principal: apigateway.amazonaws.com
+      SourceArn: !Sub 'arn:aws:execute-api:${AWS::Region}:${AWS::AccountId}:${ApiGateway}/*'
+
+  # API Gateway REST API
+  ApiGateway:
+    Type: AWS::ApiGateway::RestApi
+    Properties:
+      Name: !Sub '${Environment}-cloder-api'
+      Description: API for Cloder user data management
+      EndpointConfiguration:
+        Types:
+          - REGIONAL
+
+  # Cognito Authorizer
+  CognitoAuthorizer:
+    Type: AWS::ApiGateway::Authorizer
+    Properties:
+      Name: !Sub '${Environment}-cognito-authorizer'
+      Type: COGNITO_USER_POOLS
+      IdentitySource: method.request.header.Authorization
+      RestApiId: !Ref ApiGateway
+      ProviderARNs:
+        - !GetAtt CognitoUserPool.Arn
+
+  # API Gateway Resources
+  UserDataResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ParentId: !GetAtt ApiGateway.RootResourceId
+      PathPart: users
+
+  UserIdResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ParentId: !Ref UserDataResource
+      PathPart: '{userId}'
+
+  DataResource:
+    Type: AWS::ApiGateway::Resource
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ParentId: !Ref UserIdResource
+      PathPart: data
+
+  # GET Method
+  GetMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref DataResource
+      HttpMethod: GET
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${UserDataFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseModels:
+            application/json: Empty
+
+  # POST Method
+  PostMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref DataResource
+      HttpMethod: POST
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${UserDataFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 201
+          ResponseModels:
+            application/json: Empty
+
+  # PUT Method
+  PutMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref DataResource
+      HttpMethod: PUT
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${UserDataFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseModels:
+            application/json: Empty
+
+  # DELETE Method
+  DeleteMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref DataResource
+      HttpMethod: DELETE
+      AuthorizationType: COGNITO_USER_POOLS
+      AuthorizerId: !Ref CognitoAuthorizer
+      Integration:
+        Type: AWS_PROXY
+        IntegrationHttpMethod: POST
+        Uri: !Sub 'arn:aws:apigateway:${AWS::Region}:lambda:path/2015-03-31/functions/${UserDataFunction.Arn}/invocations'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseModels:
+            application/json: Empty
+
+  # OPTIONS Method for CORS
+  OptionsMethod:
+    Type: AWS::ApiGateway::Method
+    Properties:
+      RestApiId: !Ref ApiGateway
+      ResourceId: !Ref DataResource
+      HttpMethod: OPTIONS
+      AuthorizationType: NONE
+      Integration:
+        Type: MOCK
+        IntegrationResponses:
+          - StatusCode: 200
+            ResponseParameters:
+              method.response.header.Access-Control-Allow-Headers: "'Content-Type,X-Amz-Date,Authorization,X-Api-Key,X-Amz-Security-Token'"
+              method.response.header.Access-Control-Allow-Methods: "'GET,POST,PUT,DELETE,OPTIONS'"
+              method.response.header.Access-Control-Allow-Origin: "'*'"
+            ResponseTemplates:
+              application/json: ''
+        PassthroughBehavior: WHEN_NO_MATCH
+        RequestTemplates:
+          application/json: '{"statusCode": 200}'
+      MethodResponses:
+        - StatusCode: 200
+          ResponseParameters:
+            method.response.header.Access-Control-Allow-Headers: true
+            method.response.header.Access-Control-Allow-Methods: true
+            method.response.header.Access-Control-Allow-Origin: true
+          ResponseModels:
+            application/json: Empty
+
+  # API Gateway Deployment
+  ApiDeployment:
+    Type: AWS::ApiGateway::Deployment
+    DependsOn:
+      - GetMethod
+      - PostMethod
+      - PutMethod
+      - DeleteMethod
+      - OptionsMethod
+    Properties:
+      RestApiId: !Ref ApiGateway
+      Description: !Sub 'Deployment for ${Environment} environment'
+
+  # API Gateway Stage
+  ApiStage:
+    Type: AWS::ApiGateway::Stage
+    Properties:
+      RestApiId: !Ref ApiGateway
+      DeploymentId: !Ref ApiDeployment
+      StageName: !Ref Environment
+      Description: !Sub '${Environment} stage'
+      TracingEnabled: true
+      MethodSettings:
+        - ResourcePath: '/*'
+          HttpMethod: '*'
+          LoggingLevel: INFO
+          DataTraceEnabled: true
+          MetricsEnabled: true
+
+Outputs:
+  UserPoolId:
+    Description: Cognito User Pool ID
+    Value: !Ref CognitoUserPool
+    Export:
+      Name: !Sub '${Environment}-UserPoolId'
+
+  UserPoolClientId:
+    Description: Cognito User Pool Client ID
+    Value: !Ref CognitoUserPoolClient
+    Export:
+      Name: !Sub '${Environment}-UserPoolClientId'
+
+  UserPoolArn:
+    Description: Cognito User Pool ARN
+    Value: !GetAtt CognitoUserPool.Arn
+    Export:
+      Name: !Sub '${Environment}-UserPoolArn'
+
+  DynamoDBTableName:
+    Description: DynamoDB Table Name
+    Value: !Ref UserDataTable
+    Export:
+      Name: !Sub '${Environment}-UserDataTableName'
+
+  DynamoDBTableArn:
+    Description: DynamoDB Table ARN
+    Value: !GetAtt UserDataTable.Arn
+    Export:
+      Name: !Sub '${Environment}-UserDataTableArn'
+
+  ApiGatewayUrl:
+    Description: API Gateway URL
+    Value: !Sub 'https://${ApiGateway}.execute-api.${AWS::Region}.amazonaws.com/${Environment}'
+    Export:
+      Name: !Sub '${Environment}-ApiGatewayUrl'
+
+  ApiGatewayId:
+    Description: API Gateway ID
+    Value: !Ref ApiGateway
+    Export:
+      Name: !Sub '${Environment}-ApiGatewayId'
+
+  LambdaFunctionArn:
+    Description: Lambda Function ARN
+    Value: !GetAtt UserDataFunction.Arn
+    Export:
+      Name: !Sub '${Environment}-LambdaFunctionArn'
+
+  CognitoAuthorizerId:
+    Description: Cognito Authorizer ID
+    Value: !Ref CognitoAuthorizer
+    Export:
+      Name: !Sub '${AWS::StackName}-${Environment}-cognito-authorizer-id'
+
+  ProfilePicturesBucketName:
+    Description: S3 Bucket for Profile Pictures
+    Value: !Ref ProfilePicturesBucket
+    Export:
+      Name: !Sub '${Environment}-ProfilePicturesBucketName'
+
+  ProfilePicturesBucketArn:
+    Description: S3 Bucket ARN for Profile Pictures
+    Value: !GetAtt ProfilePicturesBucket.Arn
+    Export:
+      Name: !Sub '${Environment}-ProfilePicturesBucketArn'
